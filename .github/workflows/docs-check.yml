@@ -1,0 +1,344 @@
+# Documentation Maintenance Workflow
+# Automatically checks documentation consistency and suggests updates
+
+name: Documentation Check
+
+on:
+  push:
+    branches: [ main, develop ]
+    paths:
+      - 'docs/**'
+      - 'app/build.gradle.kts'
+      - 'gradle/libs.versions.toml'
+      - 'scripts/update-docs.sh'
+      - '.github/workflows/docs-check.yml'
+  pull_request:
+    branches: [ main, develop ]
+    paths:
+      - 'docs/**'
+      - 'app/build.gradle.kts'
+      - 'gradle/libs.versions.toml'
+  schedule:
+    # Run weekly on Sundays at 00:00 UTC
+    - cron: '0 0 * * 0'
+  workflow_dispatch:
+    inputs:
+      update_dates:
+        description: 'Update last modified dates'
+        required: false
+        default: 'false'
+        type: boolean
+
+jobs:
+  check-docs:
+    runs-on: ubuntu-latest
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 0
+    
+    - name: Setup Node.js for markdown tools
+      uses: actions/setup-node@v4
+      with:
+        node-version: '18'
+        cache: 'npm'
+        cache-dependency-path: '**/package-lock.json'
+    
+    - name: Install markdown tools
+      run: |
+        npm install -g markdownlint-cli
+        npm install -g markdown-link-check
+    
+    - name: Make scripts executable
+      run: chmod +x scripts/update-docs.sh
+    
+    - name: Run documentation maintenance script
+      id: docs-check
+      run: |
+        if [[ "${{ github.event.inputs.update_dates }}" == "true" ]]; then
+          ./scripts/update-docs.sh --update-dates
+        else
+          ./scripts/update-docs.sh
+        fi
+    
+    - name: Lint markdown files
+      run: |
+        markdownlint docs/ --config .markdownlint.json || true
+    
+    - name: Check markdown links
+      run: |
+        find docs/ -name "*.md" -exec markdown-link-check {} \; || true
+    
+    - name: Check for broken relative links
+      run: |
+        echo "Checking for broken relative links..."
+        broken_links=()
+        
+        for file in docs/*.md; do
+          if [[ -f "$file" ]]; then
+            # Extract relative links to other markdown files
+            while IFS= read -r line; do
+              if [[ "$line" =~ \]\(\.\/([^)]+\.md)\) ]]; then
+                linked_file="docs/${BASH_REMATCH[1]}"
+                if [[ ! -f "$linked_file" ]]; then
+                  broken_links+=("$(basename "$file") -> ${BASH_REMATCH[1]}")
+                fi
+              fi
+            done < "$file"
+          fi
+        done
+        
+        if [[ ${#broken_links[@]} -gt 0 ]]; then
+          echo "❌ Broken relative links found:"
+          printf '%s\n' "${broken_links[@]}"
+          exit 1
+        else
+          echo "✅ All relative links are valid"
+        fi
+    
+    - name: Check documentation completeness
+      run: |
+        echo "Checking documentation completeness..."
+        
+        required_docs=(
+          "docs/README.md"
+          "docs/01-project-overview.md"
+          "docs/02-architecture.md"
+          "docs/03-setup-and-installation.md"
+          "docs/04-build-configuration.md"
+          "docs/05-development-workflow.md"
+          "docs/06-testing-guide.md"
+          "docs/07-api-documentation.md"
+          "docs/08-deployment-guide.md"
+          "docs/09-troubleshooting.md"
+          "docs/10-contributing.md"
+        )
+        
+        missing_docs=()
+        for doc in "${required_docs[@]}"; do
+          if [[ ! -f "$doc" ]]; then
+            missing_docs+=("$doc")
+          fi
+        done
+        
+        if [[ ${#missing_docs[@]} -gt 0 ]]; then
+          echo "❌ Missing required documentation:"
+          printf '%s\n' "${missing_docs[@]}"
+          exit 1
+        else
+          echo "✅ All required documentation files exist"
+        fi
+    
+    - name: Generate documentation statistics
+      run: |
+        echo "📊 Documentation Statistics:"
+        total_files=$(find docs/ -name "*.md" | wc -l)
+        total_lines=$(find docs/ -name "*.md" -exec wc -l {} + | tail -1 | awk '{print $1}')
+        total_size=$(find docs/ -name "*.md" -exec wc -c {} + | tail -1 | awk '{print $1}')
+        size_kb=$((total_size / 1024))
+        
+        echo "  - Total files: $total_files"
+        echo "  - Total lines: $total_lines"
+        echo "  - Total size: ${size_kb}KB"
+        
+        echo ""
+        echo "📄 File sizes:"
+        find docs/ -name "*.md" -exec wc -l {} + | head -n -1 | sort -nr | head -10
+    
+    - name: Check for TODO items
+      run: |
+        echo "🔍 Checking for TODO items..."
+        todo_files=$(grep -r -l -i "TODO\|FIXME\|XXX\|HACK" docs/ || true)
+        
+        if [[ -n "$todo_files" ]]; then
+          echo "📝 Files with TODO items:"
+          echo "$todo_files"
+          echo ""
+          echo "TODO items found:"
+          grep -r -n -i "TODO\|FIXME\|XXX\|HACK" docs/ || true
+        else
+          echo "✅ No TODO items found"
+        fi
+    
+    - name: Validate markdown syntax
+      run: |
+        echo "🔍 Validating markdown syntax..."
+        
+        # Check for common markdown issues
+        issues_found=false
+        
+        for file in docs/*.md; do
+          if [[ -f "$file" ]]; then
+            filename=$(basename "$file")
+            
+            # Check for missing alt text in images
+            if grep -q "!\[\](" "$file"; then
+              echo "⚠️  $filename: Missing alt text in image(s)"
+              issues_found=true
+            fi
+            
+            # Check for empty headers
+            if grep -q "^#\+\s*$" "$file"; then
+              echo "⚠️  $filename: Empty header(s) found"
+              issues_found=true
+            fi
+            
+            # Check for inconsistent header levels
+            if awk '/^#{4,}/ && !seen_h3 { print "⚠️  '$filename': Header level 4+ without level 3"; seen_h3=0 } /^###/ { seen_h3=1 }' "$file" | grep -q "⚠️"; then
+              issues_found=true
+            fi
+          fi
+        done
+        
+        if [[ "$issues_found" = false ]]; then
+          echo "✅ No markdown syntax issues found"
+        fi
+    
+    - name: Check version consistency
+      run: |
+        echo "🔍 Checking version consistency..."
+        
+        # Extract version from build.gradle.kts
+        if [[ -f "app/build.gradle.kts" ]]; then
+          version_name=$(grep -E "versionName\s*=" app/build.gradle.kts | sed -E 's/.*versionName\s*=\s*"([^"]+)".*/\1/' || true)
+          
+          if [[ -n "$version_name" ]]; then
+            echo "Current app version: $version_name"
+            
+            # Check if README mentions current version
+            if [[ -f "docs/README.md" ]]; then
+              if ! grep -q "$version_name" docs/README.md; then
+                echo "⚠️  README.md may need version update (current: $version_name)"
+              else
+                echo "✅ README.md version is current"
+              fi
+            fi
+          else
+            echo "⚠️  Could not extract version from build.gradle.kts"
+          fi
+        else
+          echo "⚠️  build.gradle.kts not found"
+        fi
+    
+    - name: Create issue for documentation updates (if needed)
+      if: failure() && github.event_name == 'schedule'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const { data: issues } = await github.rest.issues.listForRepo({
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            labels: 'documentation',
+            state: 'open'
+          });
+          
+          const existingIssue = issues.find(issue => 
+            issue.title.includes('Documentation Maintenance')
+          );
+          
+          if (!existingIssue) {
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: 'Documentation Maintenance Required',
+              body: `This issue was automatically created because the documentation maintenance workflow detected issues.
+              
+              Please run the documentation maintenance script locally to see detailed information:
+              \`\`\`bash
+              ./scripts/update-docs.sh
+              \`\`\`
+              
+              Common issues that might need attention:
+              - Version numbers need updating
+              - Broken internal links
+              - Missing documentation files
+              - TODO items that need addressing
+              
+              This issue will be automatically closed when the documentation is updated.`,
+              labels: ['documentation', 'maintenance', 'automated']
+            });
+          }
+    
+    - name: Upload documentation artifacts
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: documentation-check-results
+        path: |
+          docs/
+          scripts/update-docs.sh
+        retention-days: 30
+    
+    - name: Comment on PR (if applicable)
+      if: github.event_name == 'pull_request'
+      uses: actions/github-script@v7
+      with:
+        script: |
+          const fs = require('fs');
+          
+          // Create a summary comment
+          const comment = `## 📚 Documentation Check Results
+          
+          The documentation maintenance workflow has completed. Please review any warnings or errors above.
+          
+          ### Quick Links
+          - [Documentation Guide](./docs/README.md)
+          - [Contributing Guide](./docs/10-contributing.md)
+          - [Maintenance Script](./scripts/update-docs.sh)
+          
+          ### Next Steps
+          If you made changes to documentation:
+          - Ensure all internal links work correctly
+          - Update version numbers if needed
+          - Run \`./scripts/update-docs.sh --update-dates\` to update modification dates
+          
+          *This comment was automatically generated by the documentation maintenance workflow.*`;
+          
+          github.rest.issues.createComment({
+            issue_number: context.issue.number,
+            owner: context.repo.owner,
+            repo: context.repo.repo,
+            body: comment
+          });
+
+  # Job to suggest updates when dependencies change
+  dependency-changes:
+    runs-on: ubuntu-latest
+    if: contains(github.event.head_commit.message, 'gradle') || contains(github.event.head_commit.message, 'dependency')
+    
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+      with:
+        fetch-depth: 2
+    
+    - name: Check for dependency changes
+      run: |
+        echo "🔍 Checking for dependency changes that might affect documentation..."
+        
+        # Check if version catalog was modified
+        if git diff HEAD~1 HEAD --name-only | grep -q "gradle/libs.versions.toml"; then
+          echo "📦 Version catalog was modified"
+          
+          # Show the diff
+          echo "Changes in gradle/libs.versions.toml:"
+          git diff HEAD~1 HEAD gradle/libs.versions.toml || true
+          
+          echo ""
+          echo "💡 Consider updating the following documentation:"
+          echo "  - docs/04-build-configuration.md (dependency versions)"
+          echo "  - docs/03-setup-and-installation.md (if new tools are required)"
+          echo "  - docs/06-testing-guide.md (if testing dependencies changed)"
+        fi
+        
+        # Check if build.gradle.kts was modified
+        if git diff HEAD~1 HEAD --name-only | grep -q "app/build.gradle.kts"; then
+          echo "🏗️  Build configuration was modified"
+          
+          echo ""
+          echo "💡 Consider updating the following documentation:"
+          echo "  - docs/04-build-configuration.md (build configuration)"
+          echo "  - docs/08-deployment-guide.md (if build process changed)"
+        fi
